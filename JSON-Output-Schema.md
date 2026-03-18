@@ -43,7 +43,7 @@ major version bump.
   "message": "open_mfdataset called without chunks= ...",
   "suggestion": "Pass chunks='auto' or a concrete dict ...",
   "fix_hint": "add chunks=\"auto\" to open_mfdataset call",
-  "url": "https://xray-hpc.github.io/rules/XR001"
+  "url": "https://github.com/greensh16/xray/wiki/xarray-Rules#xr001"
 }
 ```
 
@@ -106,7 +106,7 @@ major version bump.
       "message": "open_mfdataset called without chunks= — data will be loaded eagerly into memory",
       "suggestion": "Pass chunks='auto' or a concrete dict like chunks={'time': 100} to enable lazy Dask loading",
       "fix_hint": "add chunks=\"auto\" to open_mfdataset call",
-      "url": "https://xray-hpc.github.io/rules/XR001"
+      "url": "https://github.com/greensh16/xray/wiki/xarray-Rules#xr001"
     },
     {
       "rule_id": "XR002",
@@ -116,7 +116,7 @@ major version bump.
       "column": 12,
       "message": ".values on a lazy xarray variable forces immediate compute of the entire array",
       "suggestion": "Access .data to get the underlying Dask array without triggering compute, or slice first",
-      "url": "https://xray-hpc.github.io/rules/XR002"
+      "url": "https://github.com/greensh16/xray/wiki/xarray-Rules#xr002"
     }
   ],
   "summary": {

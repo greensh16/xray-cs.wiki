@@ -13,7 +13,7 @@ or any HPC cluster.
 
 ```bash
 # Install (replace with your platform binary)
-curl -L https://github.com/xray-hpc/xray/releases/latest/download/xray-linux-x86_64 \
+curl -L https://github.com/greensh16/xray/releases/latest/download/xray-linux-x86_64 \
   -o ~/.local/bin/xray && chmod +x ~/.local/bin/xray
 
 # Lint a single file
