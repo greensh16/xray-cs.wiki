@@ -53,31 +53,77 @@ exclude = [
 # ── xarray rules ─────────────────────────────────────────────────────────────
 
 [xarray]
-# Minimum file count for open_mfdataset to trigger XR001.
-# Default: 1 (any call without chunks= is flagged).
-min_files_threshold = 1
+# Report XR002 (.values on a DataArray) as an error rather than a warning.
+# Default: false.
+values_access_is_error = false
 
 # ── Dask rules ────────────────────────────────────────────────────────────────
 
 [dask]
-# Maximum number of .compute() calls per function before DK001 triggers.
-# Default: 1.
-max_computes_per_loop = 1
+# Number of .compute() calls in one file above which DK003 fires.
+# Default: 3.
+compute_call_threshold = 3
 
 # ── NumPy / pandas rules ──────────────────────────────────────────────────────
 
 [numpy]
-# Minimum array size (elements) for NP001 to trigger.
-# Default: 0 (always flag np.loadtxt).
-loadtxt_size_threshold = 0
+# Flag DataFrame.iterrows() (NP001). Disable if your project deliberately
+# uses iterrows on small frames.
+# Default: true.
+flag_iterrows = true
 
 # ── I/O rules ─────────────────────────────────────────────────────────────────
 
 [io]
-# Minimum file size (MB) for IO006 (scipy engine on large files).
-# Default: 100 MB.
-scipy_size_threshold_mb = 100
+# Flag uncompressed / unchunked storage: np.save (IO001) and direct
+# netCDF4.Dataset opens (IO002).
+# Default: true.
+flag_missing_compression = true
+
+# ── HPC job scripts ───────────────────────────────────────────────────────────
+
+[job]
+# Submission script to cross-check the Python against, as a path or a glob.
+# Enables the JOB rules without needing --job on every run. The first match
+# in sorted order is used. Unset by default — that is what makes the whole
+# domain opt-in.
+# script = "submit.sh"
 ```
+
+> **Every section rejects unknown keys**, so a typo is reported rather than
+> silently ignored. Note that four keys documented here before v1.2
+> (`min_files_threshold`, `max_computes_per_loop`, `loadtxt_size_threshold`,
+> `scipy_size_threshold_mb`) never existed in the code — copying them produced
+> a hard parse failure. The schema above is the real one.
+
+---
+
+## HPC job scripts — `[job]`
+
+The [JOB rules](Job-Rules) compare the Python against the submission script
+that launches it: allocated cores versus the dask cluster actually built, a
+memory request versus an unchunked read, a GPU nothing imports a library for.
+
+They are **opt-in**. Either pass the script per run:
+
+```bash
+xray --job run.sh analysis.py
+```
+
+or name it once, so CI picks it up without the flag:
+
+```toml
+[job]
+script = "submit.sh"       # a path, or a glob like "jobs/*.sh"
+```
+
+`--job` overrides `[job].script`; `XRAY_JOB` works too. When a glob matches
+several scripts the first in sorted order is used.
+
+Parsing is purely syntactic: `#SBATCH` / `#PBS` directives are read as text,
+the shell is never executed, and no variable is expanded. A directive xray
+cannot read — `--cpus-per-task=$NCPUS` — produces no finding rather than a
+guess.
 
 ---
 
@@ -118,6 +164,8 @@ notebooks/exploratory/scratch.py
 | `XRAY_FORMAT` | `--format` | `XRAY_FORMAT=json` |
 | `XRAY_MIN_SEVERITY` | `--min-severity` | `XRAY_MIN_SEVERITY=warning` |
 | `XRAY_DISABLE` | `--disable` | `XRAY_DISABLE=NP003,XR004` |
+| `XRAY_FAIL_ON` | `--fail-on` | `XRAY_FAIL_ON=warning` |
+| `XRAY_JOB` | `--job` | `XRAY_JOB=submit.sh` |
 
 Environment variables are useful in PBS/Slurm job scripts where you can't
 modify the project's `xray.toml`:
@@ -145,6 +193,12 @@ Options:
   --disable <RULES>          Comma-separated rule IDs to disable
   --config <FILE>            Path to xray.toml
   --diff <REF>               Lint only files changed since git ref
+  --job <SCRIPT>             Cross-check against an HPC submission script
+                             (#SBATCH / #PBS), enabling the JOB rules
+  --fail-on <SEVERITY>       Lowest severity that exits non-zero
+                             [hint|warning|error|never]  (default: error)
+  --fix                      Apply available auto-fixes in place
+  --dry-run                  With --fix, show the diff without writing
   --watch                    Re-lint on file changes (Ctrl-C to stop)
   --stats                    Print per-rule and per-file summary after linting
   --list-rules               Print all available rule IDs and exit
@@ -154,6 +208,9 @@ Options:
 Commands:
   explain <RULE_ID>          Show rationale and examples for a rule
   init                       Write an annotated xray.toml to the current directory
+  fix [PATHS]                Rewrite files in place, applying every auto-fix
+  rules                      List rules as a table or as JSON
+  doctor <FILE>              Explain why xray did or did not fire on a file
   lsp                        Start the Language Server Protocol server
   completions <SHELL>        Generate shell completions [bash|zsh|fish]
 ```
@@ -161,6 +218,10 @@ Commands:
 ---
 
 ## Inline Suppression
+
+> Full detail, including XR000 (stale suppressions) and the order in which
+> suppressions are applied, is on the [Suppressions](Suppressions) page.
+
 
 Suppress a specific rule on one line:
 

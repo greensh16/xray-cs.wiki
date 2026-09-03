@@ -5,107 +5,155 @@ correctness issues in NumPy and pandas code. The common thread is that Python
 loops and Python callables applied element-by-element are 10–1000× slower than
 equivalent vectorised NumPy/pandas operations on large arrays.
 
+The domain runs when a file imports **either** numpy or pandas. NP001, NP005
+and NP007 are pandas rules carrying numpy IDs: they predate the
+[PD domain](Pandas-Rules) added in v1.2, and renaming them would break every
+suppression comment already written against them.
+
 ---
 
 ## NP001
 
-**`np.loadtxt` on large files**
+**`DataFrame.iterrows()`**
 Default severity: **Warning**
 
 ### What is flagged
 
 ```python
-import numpy as np
-
-data = np.loadtxt("large_file.csv")        # ← NP001
-data = np.loadtxt("observations.txt")     # ← NP001
+for i, row in df.iterrows():          # ← NP001
+    total += row["value"]
 ```
 
 ### Why is this slow on HPC?
 
-`np.loadtxt` reads the file line-by-line in Python, parses each line as a
-Python list, then converts to a NumPy array at the end. For files larger than
-a few MB this is dramatically slower than `np.fromfile` (binary) or
-`pandas.read_csv` (C parser). On a 1 GB CSV file, `loadtxt` can take minutes
-while `read_csv` takes seconds.
+`iterrows()` constructs a Series for every row, boxing each column value into a
+Python object and throwing away the frame's columnar layout. It is typically
+10–100× slower than the vectorised equivalent, and the gap widens with the
+number of columns.
+
+It also loses dtypes: a row Series has a single dtype, so an int column read
+through `iterrows()` comes back as `float64` or `object` if any other column
+forces it.
 
 ### Correct pattern
 
 ```python
-import pandas as pd
-import numpy as np
+total = df["value"].sum()                     # a whole-column reduction
+df["scaled"] = df["value"] * 2                # a whole-column transform
+out = df.apply(compute, axis=1)               # still row-wise, but ~5x faster
+```
 
-# For CSV files: pandas C parser is ~100x faster
-data = pd.read_csv("large_file.csv").to_numpy()
+### Related
 
-# For binary data: numpy fromfile or load
-data = np.fromfile("data.bin", dtype=np.float32)
-data = np.load("data.npy")
+[PD001](Pandas-Rules#pd001) covers the worse case — an `iterrows()` reached
+from inside an *enclosing* loop, where the whole pass repeats per outer
+iteration. When both apply, only PD001 is reported.
+
+### Configuration
+
+```toml
+[numpy]
+flag_iterrows = false   # if your project deliberately uses iterrows on small frames
 ```
 
 ---
 
 ## NP002
 
-**`np.append` inside a loop**
-Default severity: **Warning**
+**`pd.concat` / `np.concatenate` inside a loop**
+Default severity: **Error**
 
 ### What is flagged
 
 ```python
-result = np.array([])
+out = pd.DataFrame()
+for f in files:
+    out = pd.concat([out, pd.read_csv(f)])       # ← NP002
+
+acc = np.array([])
 for item in items:
-    result = np.append(result, compute(item))   # ← NP002
+    acc = np.concatenate([acc, compute(item)])   # ← NP002
 ```
 
 ### Why is this slow on HPC?
 
-`np.append` always creates a brand-new array by copying the entire existing
-array plus the new element(s). A loop with N iterations is O(N²) in both time
-and memory. For 10,000 elements this means ~50 million unnecessary element
-copies.
+Both functions allocate a brand-new array or frame and copy **everything** that
+came before, every time. A loop of N iterations is O(N²) in time and in peak
+memory — for 10,000 elements, roughly 50 million redundant element copies.
+
+The memory profile is the part that kills HPC jobs: at the final iteration you
+hold both the old and the new copy simultaneously, so peak usage is twice the
+result even though the result itself fits.
 
 ### Correct pattern
 
-```python
-# Accumulate in a Python list (O(1) append), convert once
-results = [compute(item) for item in items]
-result = np.array(results)
+Collect first, concatenate once:
 
-# Or pre-allocate if size is known
-result = np.empty(len(items))
-for i, item in enumerate(items):
-    result[i] = compute(item)
+```python
+frames = [pd.read_csv(f) for f in files]
+out = pd.concat(frames, ignore_index=True)
+
+parts = [compute(item) for item in items]
+acc = np.concatenate(parts)
 ```
+
+Or pre-allocate, when the size is known:
+
+```python
+acc = np.empty(len(items), dtype=np.float32)
+for i, item in enumerate(items):
+    acc[i] = compute(item)
+```
+
+### Scope
+
+Only numpy's and pandas' functions are flagged, resolved through the file's
+import aliases. `xr.concat` in a loop is [XR007](xarray-Rules#xr007) and
+`da.concatenate` is [DK009](Dask-Rules#dk009); a `concat` method on an
+unrelated object is not flagged at all.
 
 ---
 
 ## NP003
 
-**`np.array` without `dtype=`**
+**`np.zeros` / `np.ones` / `np.empty` / `np.full` without `dtype=`**
 Default severity: **Hint**
 
 ### What is flagged
 
 ```python
-arr = np.array([1.0, 2.0, 3.0])         # ← NP003 — dtype inferred
-arr = np.array(data_list)               # ← NP003
+grid = np.zeros((1024, 1024))        # ← NP003 — float64 by default
+mask = np.ones((512, 512))           # ← NP003
+buf  = np.empty(n)                   # ← NP003
+fill = np.full((4, 4), 0)            # ← NP003 — int64, inferred from the 0
 ```
 
 ### Why does this matter?
 
-Without an explicit `dtype=`, NumPy infers the dtype from the input, which
-can silently produce `float64` when you need `float32`, doubling memory usage.
-On HPC systems processing climate or simulation data, the difference between
-`float32` and `float64` arrays can be the difference between fitting in a
-node's memory or not.
+`zeros`, `ones` and `empty` default to `float64`. When your data is a mask, an
+index array, or single-precision model output, that is **double the memory for
+no benefit** — and on a memory-capped job (see [JOB003](Job-Rules#job003)) it
+is the difference between finishing and being killed.
+
+`np.full` is a different trap and gets its own message: it infers the dtype
+from the *fill value*, so `np.full(shape, 0)` is `int64` and
+`np.full(shape, 0.0)` is `float64`. Writing floats into the first one silently
+truncates them.
 
 ### Correct pattern
 
 ```python
-arr = np.array([1.0, 2.0, 3.0], dtype=np.float32)
-arr = np.array(data_list, dtype=np.float64)
+grid = np.zeros((1024, 1024), dtype=np.float32)
+mask = np.ones((512, 512), dtype=bool)
+idx  = np.zeros(n, dtype=np.int32)
+fill = np.full((4, 4), 0, dtype=np.float32)
 ```
+
+### Scope
+
+Only numpy's allocators are flagged, resolved through import aliases — `da.ones(...)`
+is dask's and is not this rule's business. The rule also stays quiet when the
+call forwards `**kwargs`, since `dtype` may well be in there.
 
 ---
 
@@ -152,33 +200,42 @@ result = gammaln(array)
 
 ## NP005
 
-**`np.where` with Python callable**
+**Chained indexing `df[col][row]`**
 Default severity: **Warning**
 
 ### What is flagged
 
 ```python
-result = np.where(condition, func(a), func(b))  # ← NP005
+value = df["temp"][0]        # ← NP005
 ```
 
-### Why is this slow on HPC?
+### Why does this matter?
 
-`np.where(condition, x, y)` expects arrays for `x` and `y`. When you pass a
-Python function call, Python evaluates *both* branches eagerly for every
-element before `np.where` selects between them — there is no short-circuit
-evaluation. This is rarely what the developer intends and can produce incorrect
-results when the "false" branch raises an error or has side effects.
+`df[col][row]` is two separate indexing operations. The first returns a Series
+that may be a **view or a copy** — pandas does not promise which — and the
+second indexes into whatever that was.
+
+For a read this is mostly a performance and clarity problem: two index
+operations where one would do. For a *write* it silently loses data, which is
+why the assignment form is a separate, more serious rule:
+[PD003](Pandas-Rules#pd003). When both apply, only PD003 is reported.
+
+### What is *not* flagged
+
+```python
+value = grid[1][2]           # a list of lists, or a 2-D ndarray — fine
+```
+
+The rule requires the inner subscript to select by **string key**, which is
+what distinguishes pandas column-then-row indexing from ordinary nested
+indexing. Flagging `grid[0][1]` was this rule's most common false positive.
 
 ### Correct pattern
 
 ```python
-# Pre-compute both arrays (often fine if both are cheap)
-x = compute_x(a)
-y = compute_y(b)
-result = np.where(condition, x, y)
-
-# Or use np.select for multiple conditions
-result = np.select([cond1, cond2], [val1, val2], default=val_default)
+value = df.loc[0, "temp"]      # label-based, one operation
+value = df.iloc[0, 3]          # positional
+value = df.at[0, "temp"]       # single scalar, fastest
 ```
 
 ---

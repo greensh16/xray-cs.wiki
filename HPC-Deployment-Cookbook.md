@@ -23,19 +23,19 @@ binary — no Python environment, no modules, no `pip install`.
 ## Installation
 
 Download the binary for your platform from the
-[GitHub releases page](https://github.com/greensh16/xray/releases/latest):
+[GitHub releases page](https://github.com/greensh16/xray-cs/releases/latest):
 
 ```bash
 # Linux x86-64 (Gadi, Setonix, most clusters)
-curl -L https://github.com/greensh16/xray/releases/latest/download/xray-linux-x86_64 \
+curl -L https://github.com/greensh16/xray-cs/releases/latest/download/xray-linux-x86_64 \
   -o ~/.local/bin/xray && chmod +x ~/.local/bin/xray
 
 # Linux aarch64 (ARM nodes, some cloud HPC)
-curl -L https://github.com/greensh16/xray/releases/latest/download/xray-linux-aarch64 \
+curl -L https://github.com/greensh16/xray-cs/releases/latest/download/xray-linux-aarch64 \
   -o ~/.local/bin/xray && chmod +x ~/.local/bin/xray
 
 # macOS arm64 (Apple Silicon, local development)
-curl -L https://github.com/greensh16/xray/releases/latest/download/xray-macos-arm64 \
+curl -L https://github.com/greensh16/xray-cs/releases/latest/download/xray-macos-arm64 \
   -o ~/.local/bin/xray && chmod +x ~/.local/bin/xray
 
 # Verify
@@ -60,7 +60,7 @@ most data lives on `/scratch` and `/g/data`. The login nodes are shared.
 ```bash
 # Install once to your home directory — binary is ~5 MB
 mkdir -p ~/.local/bin
-curl -L https://github.com/greensh16/xray/releases/latest/download/xray-linux-x86_64 \
+curl -L https://github.com/greensh16/xray-cs/releases/latest/download/xray-linux-x86_64 \
   -o ~/.local/bin/xray && chmod +x ~/.local/bin/xray
 
 # Test
@@ -120,7 +120,7 @@ quotas; scratch is on Lustre with POSIX semantics.
 
 ```bash
 mkdir -p ~/.local/bin
-curl -L https://github.com/greensh16/xray/releases/latest/download/xray-linux-x86_64 \
+curl -L https://github.com/greensh16/xray-cs/releases/latest/download/xray-linux-x86_64 \
   -o ~/.local/bin/xray && chmod +x ~/.local/bin/xray
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
 source ~/.bashrc
@@ -204,7 +204,7 @@ Add xray to `.pre-commit-config.yaml` to lint before every commit:
 
 ```yaml
 repos:
-  - repo: https://github.com/greensh16/xray
+  - repo: https://github.com/greensh16/xray-cs
     rev: v0.8.0
     hooks:
       - id: xray
@@ -246,7 +246,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: greensh16/xray-action@v1
+      - uses: greensh16/xray-cs-action@v1
         with:
           paths: src/
           min-severity: warning
@@ -256,7 +256,7 @@ jobs:
 For PR-aware linting (only changed files):
 
 ```yaml
-- uses: greensh16/xray-action@v1
+- uses: greensh16/xray-cs-action@v1
   with:
     diff: ${{ github.event.pull_request.base.sha }}
     min-severity: warning
@@ -269,7 +269,7 @@ For PR-aware linting (only changed files):
 xray:
   image: alpine:latest
   script:
-    - curl -L https://github.com/greensh16/xray/releases/latest/download/xray-linux-x86_64
+    - curl -L https://github.com/greensh16/xray-cs/releases/latest/download/xray-linux-x86_64
         -o /usr/local/bin/xray && chmod +x /usr/local/bin/xray
     - xray --format gitlab-codequality src/ > gl-code-quality-report.json
   artifacts:

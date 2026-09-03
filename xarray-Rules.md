@@ -377,3 +377,83 @@ ds.to_netcdf("output.nc", encoding=encoding)
 ### References
 
 - [xarray I/O — writing encoded data](https://docs.xarray.dev/en/stable/user-guide/io.html#writing-encoded-data)
+
+---
+
+## XR012
+
+**A literal chunk length of 1 in `chunks=` or `.chunk()`**
+Default severity: **Warning** · *Added in v1.2*
+
+### What is flagged
+
+```python
+ds = xr.open_dataset("era5.nc", chunks={"time": 1})   # ← XR012
+ds = ds.chunk(time=1)                                 # ← XR012 (method form)
+ds = ds.chunk({"time": 1})                            # ← XR012 (dict form)
+ds = xr.open_dataset("era5.nc", chunks=(2, 4, 4))     # ← XR012 (32 elements)
+```
+
+### Why is this slow on HPC?
+
+Array *shapes* need a runtime, so xray says nothing about whether a chunking is
+well proportioned. Chunk *arguments* are a different matter: they are literals
+sitting in the source, and a chunk length of 1 is recognisable from the literal
+alone as a mistake.
+
+A chunk of 1 along a dimension means **one dask task per index along that
+axis**. On a 40-year hourly dataset that is ~350,000 tasks, each carrying
+roughly a millisecond of scheduler overhead — so five minutes of pure
+bookkeeping before any arithmetic happens.
+
+On a parallel filesystem it is worse than that. Each task issues its own read,
+so each one is a separate metadata round-trip to the Lustre MDS. The MDS is a
+shared, single-point resource: a job doing this does not only run slowly
+itself, it slows down `ls` for everyone else on the filesystem. This is the
+single most common way a well-meaning dask job becomes a site incident.
+
+### What is *not* flagged
+
+```python
+ds = ds.chunk({"time": 24})        # a partial dict — other dims stay whole
+ds = xr.open_dataset(p, chunks="auto")
+ds = ds.chunk({"time": -1})        # -1 means "one chunk here" — deliberate
+ds = ds.chunk({"time": step})      # not a literal; xray cannot read it
+```
+
+The trivially-small check — a product under 64 elements — applies only to
+**positional** specs, a tuple or list, which must cover every dimension. A dict
+names the dimensions it constrains and leaves the rest at full extent, so
+`chunks={"time": 24}` is a chunk of 24 × 181 × 360 elements, not 24, and
+reading its product would be meaningless.
+
+`-1` is xarray and dask's "one chunk along this axis". It parses as a unary
+operator rather than an integer literal, and it is a deliberate instruction
+rather than an accidental singleton, so it is never reported.
+
+### Correct pattern
+
+```python
+ds = xr.open_dataset("era5.nc", chunks={"time": 24 * 30})   # ~1 chunk/month
+ds = xr.open_dataset("era5.nc", chunks="auto")              # let dask size it
+```
+
+Dask's guidance is at least ~100 MB per chunk — around 13 million float64
+elements. Match the chunking to the **file's** on-disk layout where you can: a
+chunk that spans exactly one NetCDF/Zarr chunk avoids read amplification
+entirely.
+
+### When a chunk of 1 is right
+
+Some `map_blocks` and per-timestep workflows genuinely want one task per step.
+Say so on the line:
+
+```python
+ds = ds.chunk({"time": 1})   # xray: disable=XR012 — per-timestep map_blocks
+```
+
+### References
+
+- [xarray — chunking and performance](https://docs.xarray.dev/en/stable/user-guide/dask.html#chunking-and-performance)
+- [dask — choosing good chunk sizes](https://blog.dask.org/2021/11/02/choosing-dask-chunk-sizes)
+- [DK010](Dask-Rules#dk010) — the same analysis applied to `.rechunk()`

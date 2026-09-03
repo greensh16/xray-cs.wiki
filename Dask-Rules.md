@@ -302,3 +302,66 @@ acc = da.concatenate(chunks)   # single O(n) pass
 ### References
 
 - [dask.array.concatenate docs](https://docs.dask.org/en/stable/array-api.html#dask.array.concatenate)
+
+---
+
+## DK010
+
+**`.rechunk()` to a chunk of 1, or a trivially small chunk**
+Default severity: **Warning** · *Added in v1.2*
+
+### What is flagged
+
+```python
+arr = arr.rechunk((1, 1000))    # ← DK010
+arr = arr.rechunk(1)            # ← DK010 — every dimension
+arr = arr.rechunk(chunks=1)     # ← DK010 — keyword form
+arr = arr.rechunk((2, 4))       # ← DK010 — 8 elements per chunk
+```
+
+### Why is this slow on HPC?
+
+The same literal-only analysis as [XR012](xarray-Rules#xr012), applied to the
+one dask call whose entire purpose is choosing a chunk shape.
+
+`rechunk()` is not free: it is a **full shuffle**, moving every block across
+the graph, and on a distributed cluster that means every block across the
+network. Paying that to arrive at chunks of one element is the worst of both
+worlds — the shuffle cost up front, and a task-per-element graph to execute
+afterwards.
+
+### What is *not* flagged
+
+```python
+arr = arr.rechunk("auto")
+arr = arr.rechunk((-1, 500))    # -1 means "one chunk on this axis"
+arr = arr.rechunk(target)       # not a literal
+arr = arr.rechunk((1000, 1000))
+```
+
+### Relationship to DK008
+
+[DK008](#dk008) is about *where* the rechunk happens — inside a loop. DK010 is
+about *what* it asks for. They are separate mistakes with separate fixes, so
+both are reported when both are true:
+
+```python
+for p in parts:
+    arr.rechunk(1)      # DK008 (in a loop) and DK010 (chunk of 1)
+```
+
+### Correct pattern
+
+```python
+arr = arr.rechunk((1000, 1000))   # ~8 MB chunks for float64
+arr = arr.rechunk("auto")
+```
+
+Better still, avoid the rechunk: set the chunking at read time with
+[XR001](xarray-Rules#xr001)'s `chunks=` or [DK007](#dk007)'s `chunks=`, and the
+shuffle never has to happen.
+
+### References
+
+- [dask.array.rechunk docs](https://docs.dask.org/en/stable/generated/dask.array.rechunk.html)
+- [XR012](xarray-Rules#xr012) — the same analysis at read time

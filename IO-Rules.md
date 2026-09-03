@@ -5,154 +5,198 @@ formats: NetCDF4, HDF5, Zarr, and related formats. On HPC file systems (Lustre,
 GPFS) the stakes are higher than on workstations: incorrect access patterns can
 exhaust file-system metadata servers and cause cluster-wide slowdowns.
 
+The domain runs when a file imports any of `netCDF4`, `zarr`, `numpy`, `h5py`
+or `xarray` — xarray is in the list because IO006 inspects
+`xr.open_dataset(engine=...)`.
+
 ---
 
 ## IO001
 
-**NetCDF4 opened without `mode='r'`**
+**`np.save()` — uncompressed and unchunked**
 Default severity: **Hint**
 
 ### What is flagged
 
 ```python
-from netCDF4 import Dataset
-
-nc = Dataset("data.nc")              # ← IO001 — default mode is 'r' but implicit
-nc = Dataset("data.nc", "r+")        # ← IO001 — write access on a read workflow
+np.save("output.npy", big_array)        # ← IO001
+np.savez("bundle.npz", a=x, b=y)        # ← IO001
 ```
 
 ### Why does this matter?
 
-Opening a NetCDF4 file without an explicit `mode=` relies on the default
-(`'r'`), which is correct but fragile — a refactor that passes the path as a
-keyword argument can accidentally default to write mode. Explicitly specifying
-`mode='r'` documents intent and prevents accidental modifications to shared
-input data on a Lustre file system where write-back caching can corrupt files
-under concurrent access.
+`.npy` is a raw memory dump with a small header. That makes it fast and
+dependency-free, and unsuitable for the arrays HPC jobs actually produce:
+
+- **No compression.** Model output is usually highly compressible; 5–10× is
+  routine with zlib or blosc. On a shared filesystem quota, that is the whole
+  story.
+- **No chunking.** Reading one time slice means reading the whole file, or
+  memory-mapping it and hoping the access pattern is kind.
+- **No metadata.** No units, no coordinates, no provenance — the array arrives
+  as a bare block of numbers.
 
 ### Correct pattern
 
+For arrays you will read back in slices, or share:
+
 ```python
-with Dataset("data.nc", mode="r") as nc:
-    data = nc.variables["temperature"][:]
+# Zarr — chunked, compressed, parallel-write friendly
+import zarr
+from numcodecs import Blosc
+z = zarr.open("output.zarr", mode="w", shape=arr.shape,
+              chunks=(24, 181, 360), dtype="f4",
+              compressor=Blosc(cname="lz4", clevel=5))
+z[:] = arr
+
+# Or via xarray, keeping coordinates and units
+ds.to_netcdf("output.nc", encoding={"temp": {"dtype": "float32", "zlib": True}})
+```
+
+`np.save` remains reasonable for small intermediates inside one job — suppress
+the line if that is what it is.
+
+### Configuration
+
+```toml
+[io]
+flag_missing_compression = true   # covers IO001 and IO002
 ```
 
 ---
 
 ## IO002
 
-**`xr.open_dataset` inside a loop**
-Default severity: **Warning**
+**`netCDF4.Dataset` opened directly instead of via xarray**
+Default severity: **Hint**
 
 ### What is flagged
 
 ```python
-for f in files:
-    ds = xr.open_dataset(f)          # ← IO002
-    result = ds["var"].mean()
-    results.append(result)
+import netCDF4
+nc = netCDF4.Dataset("era5.nc", "r")      # ← IO002
 ```
 
-### Why is this slow on HPC?
+### Why does this matter?
 
-Every `open_dataset` call acquires an OS file handle and reads the file's
-metadata (coordinate variables, attribute dictionaries). On a Lustre file
-system this involves a metadata server lookup, which is expensive and
-serialised. For 1000 files this means 1000 sequential metadata operations on
-the head node.
+The raw netCDF4 API hands you variables as bare arrays. Everything xarray does
+for you is then your problem:
 
-`xr.open_mfdataset` handles the same pattern with one metadata pass and can
-parallelise the reads via Dask.
+- **Coordinate alignment.** Combining two files means matching their axes by
+  hand, and an off-by-one in a time index produces plausible, wrong numbers.
+- **Scale/offset decoding.** Packed variables carry `scale_factor` and
+  `add_offset`; netCDF4 applies them only if you remember to ask.
+- **Lazy access.** There is no dask integration, so a slice is a read and a
+  large read is an OOM.
+- **Missing values.** `_FillValue` is not converted to NaN automatically.
 
 ### Correct pattern
 
 ```python
-ds = xr.open_mfdataset(files, chunks="auto", combine="by_coords")
-result = ds["var"].mean("time").compute()
+import xarray as xr
+ds = xr.open_dataset("era5.nc", chunks={"time": 24})
+```
+
+Direct netCDF4 access is legitimate for writing, for compound types xarray
+does not model, and for reading a file's structure without loading it. Suppress
+the line when that is what you are doing:
+
+```python
+nc = netCDF4.Dataset("out.nc", "w")   # xray: disable=IO002 — writing
 ```
 
 ---
 
 ## IO003
 
-**Zarr store opened without explicit `consolidated=`**
-Default severity: **Hint**
-
-### What is flagged
-
-```python
-import zarr
-
-store = zarr.open("data.zarr")                       # ← IO003
-ds = xr.open_dataset("data.zarr", engine="zarr")    # ← IO003
-```
-
-### Why does this matter?
-
-A Zarr store on a parallel file system (Lustre, GPFS, S3) contains one
-metadata file per chunk. Without `consolidated=True`, every array access
-reads the metadata for each chunk individually — potentially thousands of
-small metadata operations. Consolidated metadata stores all chunk metadata in
-a single `.zmetadata` file, reducing startup from O(chunks) to O(1) metadata
-reads.
-
-### Correct pattern
-
-```python
-# Write — consolidate metadata at creation time
-zarr.consolidate_metadata("data.zarr")
-
-# Read — tell Zarr to use the consolidated metadata
-store = zarr.open_consolidated("data.zarr")
-ds = xr.open_dataset("data.zarr", engine="zarr", consolidated=True)
-```
-
----
-
-## IO004
-
-**`h5py` dataset sliced without specifying `chunks`**
+**`zarr.open` without `chunks=`**
 Default severity: **Warning**
 
 ### What is flagged
 
 ```python
-import h5py
-
-with h5py.File("data.h5", "r") as f:
-    data = f["dataset"][:]           # ← IO004 — full read, no chunk info
-    slice_ = f["dataset"][0:100]     # ← IO004
+import zarr
+z = zarr.open("output.zarr", mode="w", shape=(8760, 721, 1440), dtype="f4")
+# ← IO003
 ```
 
-### Why is this slow on HPC?
+### Why does this matter?
 
-HDF5 files written without explicit chunking use contiguous storage. Slicing
-a contiguous dataset requires reading from the start of the file to the end
-of the requested slice, even if only a small subset is needed. Specifying
-chunk sizes at write time (and reading chunk-aligned slices) converts random
-access from O(file_size) to O(chunk_size).
+Chunking is the entire point of Zarr. Without an explicit `chunks=`, zarr picks
+a shape from a heuristic that knows nothing about your access pattern, and on a
+large array it may fall back to a single chunk — at which point the store has
+neither parallel reads nor useful compression, and every read pulls the whole
+array.
 
-At read time, the issue is accessing the dataset without knowing the chunk
-shape — `f["dataset"].chunks` returns the chunk shape and guides efficient
-slicing.
+Chunk shape also determines the number of objects on disk. On Lustre, a chunk
+shape that produces millions of tiny files is its own incident — see
+[XR012](xarray-Rules#xr012) for the same failure at the xarray level.
 
 ### Correct pattern
 
 ```python
-with h5py.File("data.h5", "r") as f:
-    ds = f["dataset"]
-    chunks = ds.chunks                 # inspect chunk shape
-    if chunks:
-        # Read chunk-aligned slices
-        data = ds[0:chunks[0], 0:chunks[1]]
-    else:
-        # Contiguous — read in one shot or rechunk when writing
-        data = ds[:]
+from numcodecs import Blosc
+
+z = zarr.open(
+    "output.zarr",
+    mode="w",
+    shape=(8760, 721, 1440),
+    chunks=(24, 181, 360),                       # one day × a lat/lon tile
+    dtype="f4",
+    compressor=Blosc(cname="lz4", clevel=5),
+)
+```
+
+Aim for chunks of at least a few MB, aligned to how the data will be read: if
+consumers take time series at a point, make the time dimension long in the
+chunk; if they take maps, make the spatial dimensions whole.
+
+---
+
+## IO004
+
+**netCDF4 variable subscripted inside a loop**
+Default severity: **Warning**
+
+### What is flagged
+
+```python
+nc = netCDF4.Dataset("barra2.nc", "r")
+for i in range(12):
+    monthly.append(nc.variables["temp"][i].mean())   # ← IO004
+```
+
+### Why is this slow on HPC?
+
+Each subscript on a netCDF4 `Variable` is a **read**. It is not cached, and it
+does not become lazy: twelve subscripts are twelve trips through the HDF5
+layer, and on a parallel filesystem twelve separate I/O operations with their
+own latency.
+
+When the loop is over a dimension of a file that lives on Lustre, this is also
+twelve metadata operations against a shared server — the same pattern that
+makes [XR012](xarray-Rules#xr012) a site-wide problem, at smaller scale.
+
+### Correct pattern
+
+Read once, outside the loop:
+
+```python
+temp = nc.variables["temp"][:]              # one read
+monthly = [temp[i].mean() for i in range(12)]
+```
+
+If the array does not fit in memory, that is the signal to use xarray with
+dask rather than to read it a slice at a time:
+
+```python
+ds = xr.open_dataset("barra2.nc", chunks={"time": 1})
+monthly = ds["temp"].groupby("time.month").mean().compute()
 ```
 
 ### References
 
-- [h5py chunked storage](https://docs.h5py.org/en/stable/high/dataset.html#chunked-storage)
+- [netCDF4-python variable indexing](https://unidata.github.io/netcdf4-python/#indexing)
 
 ---
 
